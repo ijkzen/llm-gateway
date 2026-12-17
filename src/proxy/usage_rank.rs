@@ -1,23 +1,18 @@
 //! 用量感知排序的纯比较器（供 `order_members` 使用，独立成模块便于单元测试）。
 //!
-//! 订阅制（quota）：截止时间优先（FEFO，先过期先出）——从最短窗口层（5 小时）起
-//! 逐层检查，双方该层都有额度（窗口可用且剩余 > 0）时跳过剩余百分比，改比更上层
-//! （期限更长的窗口）的截止时间链：早重置者优先、一方缺截止时间则另一方优先、都缺
-//! 则继续往更上层；截止链全平回退剩余百分比逐层比较（现有口径）。该层某方窗口
-//! 不可用/无额度则判平进入下一层。全部平局返回 Equal（调用方 shuffle 后稳定排序
-//! 实现“同等条件随机选一个”）。按量付费（balance）：按各供应商主余额字段（fetcher
-//! 标记的 primary 条目）降序。
+//! 订阅制（quota）：截止时间优先（FEFO，先过期先出）——按 月→周→日→5h 从最长窗口到最短逐层直接比较该层截止时间：早重置者优先、一方缺截止时间则有值者优先、双方都缺/相同则判平进入下一层；全部层平局回退剩余百分比（同层序逐层比较，同层打平比该层重置时间）。全部平局返回 Equal。按量付费（balance）：按各
+//! 供应商主余额字段（fetcher 标记的 primary 条目）降序。
 
 use std::cmp::Ordering;
 
 use crate::usage::types::{UsageData, WindowKind};
 
-/// 订阅制窗口层序：从最短滚动窗口到最长。
+/// 订阅制窗口层序：从最长窗口到最短（月 → 周 → 日 → 5h）。
 const QUOTA_LAYERS: [WindowKind; 4] = [
-    WindowKind::FiveHour,
-    WindowKind::Daily,
-    WindowKind::Weekly,
     WindowKind::Monthly,
+    WindowKind::Weekly,
+    WindowKind::Daily,
+    WindowKind::FiveHour,
 ];
 
 /// 比较两个供应商的订阅制剩余用量（返回 Greater = a 排在 b 前面）。
@@ -25,23 +20,16 @@ const QUOTA_LAYERS: [WindowKind; 4] = [
 pub fn cmp_quota_deadline_priority(a: Option<&UsageData>, b: Option<&UsageData>) -> Ordering {
     match (a, b) {
         (Some(x), Some(y)) => {
-            for (i, kind) in QUOTA_LAYERS.iter().enumerate() {
-                if !(has_quota(x, *kind) && has_quota(y, *kind)) {
-                    // 某方该层无额度（窗口不可用或剩余为 0）→ 判平，进入下一层。
-                    continue;
+            // 逐层直接比较该层截止时间（月→周→日→5h）：早重置者优先；
+            // 一方有截止时间另一方缺失 → 有值者优先；都缺或相同 → 判平进下一层。
+            for kind in QUOTA_LAYERS {
+                match cmp_deadline(x, y, kind) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
                 }
-                // 双方该层都有额度：不比较剩余百分比，改比更上层的截止时间，
-                // 截止更近者优先（其额度先到期，先消耗避免被重置浪费）。
-                for upper in &QUOTA_LAYERS[i + 1..] {
-                    match cmp_deadline(x, y, *upper) {
-                        Ordering::Equal => continue,
-                        ord => return ord,
-                    }
-                }
-                // 截止链全平（上层无窗口数据或截止全同/全缺）：回退剩余百分比。
-                return cmp_remaining_percent(x, y);
             }
-            Ordering::Equal
+            // 各层截止时间全平：回退剩余百分比（同层序逐层比较）。
+            cmp_remaining_percent(x, y)
         }
         (Some(_), None) => Ordering::Greater,
         (None, Some(_)) => Ordering::Less,
@@ -52,6 +40,8 @@ pub fn cmp_quota_deadline_priority(a: Option<&UsageData>, b: Option<&UsageData>)
 /// 该层是否有可用额度：该层窗口存在、剩余可推导且 > 0。多窗口取最差剩余口径
 /// （与额度门控一致：任一容器耗尽即视为该层无额度）；窗口扫描实现收敛在
 /// `UsageData::worst_window`（见 usage/types.rs），排序与判定共用同一访问器。
+/// 排序主路径已改为逐层比截止时间，本函数仅保留给测试做口径一致性对照。
+#[cfg(test)]
 fn has_quota(data: &UsageData, kind: WindowKind) -> bool {
     data.worst_window(kind)
         .and_then(|w| w.remaining_percent_value())
@@ -59,7 +49,7 @@ fn has_quota(data: &UsageData, kind: WindowKind) -> bool {
 }
 
 /// 某层截止时间比较：早重置者优先；一方有截止时间另一方缺失（窗口不可用或
-/// 无 resets_at）→ 有者可判定者优先；都缺失判平（由调用方继续往更上层比较）。
+/// 无 resets_at）→ 有者可判定者优先；都缺失判平（由调用方继续往下一层比较）。
 fn cmp_deadline(x: &UsageData, y: &UsageData, kind: WindowKind) -> Ordering {
     match (
         x.worst_window(kind).and_then(|w| w.resets_at),
@@ -72,10 +62,10 @@ fn cmp_deadline(x: &UsageData, y: &UsageData, kind: WindowKind) -> Ordering {
     }
 }
 
-/// 剩余百分比兜底（截止链全平时）：5h→日→周→月 逐层比较，即旧版订阅制口径。
-/// 与层循环的语义差异须知：层循环对「该层无额度（剩余 0）」判平进入下一层，
-/// 此处按数值比较会让 0% 判负。真实数据路径中 0% 供应商已被 order_members 的
-/// `subscription_usable` 预剔除，比较器内不可达，故保持纯函数层简单实现。
+/// 剩余百分比兜底（各层截止时间全平时）：月→周→日→5h 逐层比较。
+/// 注意：层循环对「该层无额度（剩余 0）」判平进入下一层，此处按数值比较会让
+/// 0% 判负；真实数据路径中 0% 供应商已被 order_members 的 `subscription_usable`
+/// 预剔除，比较器内不可达，故保持纯函数层简单实现。
 fn cmp_remaining_percent(x: &UsageData, y: &UsageData) -> Ordering {
     for kind in QUOTA_LAYERS {
         match cmp_window(x, y, kind) {
@@ -192,14 +182,15 @@ mod tests {
         })
     }
 
-    // ── 截止时间优先（新语义） ──
+    // ── 截止时间优先（月→周→日→5h 逐层比较） ──
 
     #[test]
     fn deadline_decides_over_remaining_percent() {
         use chrono::Duration;
         let soon = chrono::Utc::now() + Duration::hours(2);
         let later = chrono::Utc::now() + Duration::hours(2 * 24);
-        // 双方 5h 层都有额度：B 5h 剩余更低（40% < 60%）但周截止更近 → B 优先。
+        // 月窗双方都缺；周窗都有截止时间：B 周截止更近 → B 优先，
+        // 即使 A 的 5h 剩余更高（60% > 40%）。
         let a = quota_from_windows(
             1,
             vec![
@@ -227,15 +218,15 @@ mod tests {
     }
 
     #[test]
-    fn weekly_deadline_tie_falls_to_monthly() {
+    fn monthly_deadline_decides_before_weekly() {
         use chrono::Duration;
         let now = chrono::Utc::now();
-        // 周截止相同（3 天后）；月截止近者（A 10 天 vs B 20 天）优先。
+        // 月截止：A 10 天后、B 20 天后 → A 优先（即使周截止相反）。
         let a = quota_from_windows(
             1,
             vec![
                 window(WindowKind::FiveHour, 50.0),
-                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(3)),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(5)),
                 window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(10)),
             ],
         );
@@ -243,7 +234,7 @@ mod tests {
             2,
             vec![
                 window(WindowKind::FiveHour, 50.0),
-                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(3)),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(1)),
                 window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(20)),
             ],
         );
@@ -258,9 +249,92 @@ mod tests {
     }
 
     #[test]
+    fn monthly_deadline_tie_falls_to_weekly() {
+        use chrono::Duration;
+        let now = chrono::Utc::now();
+        // 月截止相同（3 天后）；周截止近者（A 1 天 vs B 5 天）优先。
+        let a = quota_from_windows(
+            1,
+            vec![
+                window(WindowKind::FiveHour, 50.0),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(1)),
+                window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(3)),
+            ],
+        );
+        let b = quota_from_windows(
+            2,
+            vec![
+                window(WindowKind::FiveHour, 50.0),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(5)),
+                window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(3)),
+            ],
+        );
+        assert_eq!(
+            cmp_quota_deadline_priority(a.as_ref(), b.as_ref()),
+            Ordering::Greater
+        );
+        assert_eq!(
+            cmp_quota_deadline_priority(b.as_ref(), a.as_ref()),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn weekly_deadline_tie_falls_to_daily_and_five_hour() {
+        use chrono::Duration;
+        let now = chrono::Utc::now();
+        // 月/周截止都相同；日截止 A 更近 → A 优先。
+        let a = quota_from_windows(
+            1,
+            vec![
+                window(WindowKind::FiveHour, 50.0),
+                window_reset_at(WindowKind::Daily, 50.0, now + Duration::hours(5)),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(3)),
+                window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(10)),
+            ],
+        );
+        let b = quota_from_windows(
+            2,
+            vec![
+                window(WindowKind::FiveHour, 50.0),
+                window_reset_at(WindowKind::Daily, 50.0, now + Duration::hours(20)),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(3)),
+                window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(10)),
+            ],
+        );
+        assert_eq!(
+            cmp_quota_deadline_priority(a.as_ref(), b.as_ref()),
+            Ordering::Greater
+        );
+        // 日截止也相同 → 落到 5h 截止：B 5h 重置更近 → B 优先。
+        let a2 = quota_from_windows(
+            3,
+            vec![
+                window_reset_at(WindowKind::FiveHour, 50.0, now + Duration::hours(4)),
+                window_reset_at(WindowKind::Daily, 50.0, now + Duration::hours(10)),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(3)),
+                window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(10)),
+            ],
+        );
+        let b2 = quota_from_windows(
+            4,
+            vec![
+                window_reset_at(WindowKind::FiveHour, 50.0, now + Duration::hours(1)),
+                window_reset_at(WindowKind::Daily, 50.0, now + Duration::hours(10)),
+                window_reset_at(WindowKind::Weekly, 50.0, now + Duration::days(3)),
+                window_reset_at(WindowKind::Monthly, 50.0, now + Duration::days(10)),
+            ],
+        );
+        assert_eq!(
+            cmp_quota_deadline_priority(b2.as_ref(), a2.as_ref()),
+            Ordering::Greater
+        );
+    }
+
+    #[test]
     fn missing_deadline_ranks_after_known() {
         use chrono::Duration;
-        // 5h 都有额度；A 周窗无截止时间、B 周窗有（且更晚）→ B 仍优先（可判定者优先）。
+        // A 周窗无截止时间、B 周窗有（且更晚）→ B 仍优先（可判定者优先）。
         let b_weekly_reset = chrono::Utc::now() + Duration::hours(2 * 24);
         let a = quota_from_windows(
             1,
@@ -286,7 +360,7 @@ mod tests {
 
     #[test]
     fn deadline_chain_tie_falls_back_to_remaining() {
-        // 5h 都有额度但上层无任何截止数据 → 兜底按 5h 剩余决胜。
+        // 各层截止时间都缺失 → 兜底按剩余百分比（月→周→日→5h）决胜。
         let high = quota(1, Some(80.0), None, None);
         let low = quota(2, Some(20.0), None, None);
         assert_eq!(
@@ -300,10 +374,9 @@ mod tests {
     }
 
     #[test]
-    fn layer_without_quota_defers_to_next() {
+    fn layer_without_deadline_defers_to_next() {
         use chrono::Duration;
-        // A 无 5h 窗口（只有周窗）、B 有 5h 窗口 → 5h 判平；周层双方都有额度、
-        // 周剩余相同 → 兜底比周截止：A 截止更近 → A 优先。
+        // A 无 5h 窗口（只有周窗）、B 有 5h 窗口；月窗都缺 → 周层截止决胜。
         let a_weekly_reset = chrono::Utc::now() + Duration::hours(2);
         let b_weekly_reset = chrono::Utc::now() + Duration::days(5);
         let a = quota_from_windows(
@@ -329,9 +402,9 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_windows_worst_zero_defers_to_next_layer() {
-        // 多池（商汤）最差剩余为 0 → 该层视为无额度判平进下一层（与额度门控
-        // subscription_usable 口径一致：任一容器耗尽即不可用）。
+    fn duplicate_windows_worst_zero_deferred_to_fallback() {
+        // 多池（商汤）同类窗口多条：取最差剩余参与兜底比较（任一容器耗尽即视为
+        // 该层无额度；真实选路中已由 subscription_usable 预剔除）。
         let mut a = quota(1, Some(90.0), Some(50.0), None).unwrap();
         a.windows.push(window(WindowKind::FiveHour, 0.0));
         let b = quota(2, Some(50.0), Some(50.0), None);
@@ -341,34 +414,47 @@ mod tests {
         );
     }
 
-    // ── 回归（无截止数据时兜底口径与旧行为一致） ──
+    // ── 剩余百分比兜底（无截止数据时） ──
 
     #[test]
-    fn daily_window_decides_before_weekly() {
-        let daily_high = quota_from_windows(
+    fn weekly_window_decides_before_daily_in_fallback() {
+        // 月→周→日→5h 顺序兜底：周剩余高者优先，即使日剩余更低。
+        let weekly_high = quota_from_windows(
             1,
             vec![
-                window(WindowKind::Daily, 80.0),
-                window(WindowKind::Weekly, 10.0),
+                window(WindowKind::Daily, 10.0),
+                window(WindowKind::Weekly, 80.0),
             ],
         );
-        let daily_low = quota_from_windows(
+        let weekly_low = quota_from_windows(
             2,
             vec![
-                window(WindowKind::Daily, 20.0),
-                window(WindowKind::Weekly, 90.0),
+                window(WindowKind::Daily, 90.0),
+                window(WindowKind::Weekly, 20.0),
             ],
         );
         assert_eq!(
-            cmp_quota_deadline_priority(daily_high.as_ref(), daily_low.as_ref()),
+            cmp_quota_deadline_priority(weekly_high.as_ref(), weekly_low.as_ref()),
             Ordering::Greater
         );
     }
 
     #[test]
-    fn tie_on_five_hour_falls_to_weekly() {
-        let a = quota(1, Some(50.0), Some(70.0), None);
-        let b = quota(2, Some(50.0), Some(30.0), None);
+    fn tie_on_weekly_falls_to_daily() {
+        let a = quota_from_windows(
+            1,
+            vec![
+                window(WindowKind::Daily, 70.0),
+                window(WindowKind::Weekly, 50.0),
+            ],
+        );
+        let b = quota_from_windows(
+            2,
+            vec![
+                window(WindowKind::Daily, 30.0),
+                window(WindowKind::Weekly, 50.0),
+            ],
+        );
         assert_eq!(
             cmp_quota_deadline_priority(a.as_ref(), b.as_ref()),
             Ordering::Greater
@@ -426,11 +512,18 @@ mod tests {
     }
 
     #[test]
-    fn missing_reset_defers_to_next_layer() {
+    fn missing_reset_defers_to_known_reset_in_same_layer() {
         use chrono::Duration;
         let later = chrono::Utc::now() + Duration::hours(4);
-        // a 的 5h 窗口无重置时间 → 5h 层打平 → 周层决胜（a 70% > b 10%）。
-        let a = quota(1, Some(50.0), Some(70.0), None);
+        // a 的 5h 窗口无重置时间；b 有 → 5h 层有值者（b）优先。
+        let a = quota_from_windows(
+            1,
+            vec![
+                window(WindowKind::FiveHour, 50.0),
+                window(WindowKind::Weekly, 70.0),
+                crate::usage::types::QuotaWindow::unavailable(WindowKind::Monthly),
+            ],
+        );
         let b = quota_from_windows(
             2,
             vec![
@@ -440,7 +533,15 @@ mod tests {
             ],
         );
         assert_eq!(
-            cmp_quota_deadline_priority(a.as_ref(), b.as_ref()),
+            cmp_quota_deadline_priority(b.as_ref(), a.as_ref()),
+            Ordering::Greater
+        );
+        // 但若 5h 双方都缺重置时间 → 落到 5h 之后的兜底（月→周→日→5h 剩余）：
+        // a 周剩余 70 > b 周剩余 10 → a 优先。
+        let b_no_reset = quota(3, Some(50.0), Some(10.0), None);
+        let a_no_reset = quota(1, Some(50.0), Some(70.0), None);
+        assert_eq!(
+            cmp_quota_deadline_priority(a_no_reset.as_ref(), b_no_reset.as_ref()),
             Ordering::Greater
         );
     }

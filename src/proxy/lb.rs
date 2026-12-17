@@ -362,9 +362,9 @@ pub(crate) async fn order_members(
     }
 }
 
-/// 订阅制组内排序：截止时间优先（FEFO）——逐层检查双方该层都有额度（剩余 > 0），
-/// 有则比较更上层截止时间（早的优先），截止链全平回退剩余百分比；层内无额度判平
-/// 进下一层。详见 `usage_rank::cmp_quota_deadline_priority`。
+/// 订阅制组内排序：截止时间优先（FEFO）——按 月→周→日→5h 逐层直接比较该层截止
+/// 时间（早重置者优先、有值者优先于缺失），全平回退剩余百分比。详见
+/// `usage_rank::cmp_quota_deadline_priority`。
 /// 先 shuffle 再稳定排序，全部平局的成员保持随机相对顺序（即“同等条件随机选一个”）。
 /// `usage` 由调用方已解析（决策日志共用同一份，避免重复抓取）。
 pub(crate) async fn rank_by_quota_with(
